@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>VR Force & Pressure Lab: Physics Simulation</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <!-- A-Frame core -->
+  <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
+  <!-- Add-ons for grab/drag/hover + easy movement -->
+  <script src="https://cdn.jsdelivr.net/gh/wmurphyrd/aframe-super-hands-component@4.0.5/dist/aframe-super-hands-component.min.js"></script>
+  <style> body{margin:0;overflow:hidden;} </style>
+</head>
+<body>
+
+<script>
+  // =================================================================
+  // --- Physics Simulation State & Logic
+  // =================================================================
+  const GRAVITY = 9.8;                 // m/s²
+  let currentBrickMass = 1.0;          // kg
+  let activeContactArea = 0.04;        // m² (default starting area)
+  let activeBrick = null;              // ID of the brick currently on the plate
+
+  // --- Core Calculation ---
+  function calculatePressure(mass, area) {
+    if (area <= 0) return {force:0, pressure:0};
+    const force = mass * GRAVITY;
+    const pressure = force / area;
+    return {force, pressure};
+  }
+
+  // --- Update UI and Balloon ---
+  function updateSimulation(pressure, force) {
+    const gaugeText = document.querySelector('#pressure-readout-text');
+    const balloon = document.querySelector('#balloon');
+    const p = Math.max(0, pressure);
+
+    gaugeText.setAttribute('value',
+      `Pressure: ${p.toFixed(2)} N/m² (Pa)\nForce: ${force.toFixed(2)} N`);
+
+    // Balloon squash/widen effect
+    const squishFactor = Math.min(1.0, p / 500.0);
+    const scaleX = 1.0 + (squishFactor * 0.5);
+    const scaleY = 1.0 - (squishFactor * 0.4);
+    balloon.setAttribute('scale', `${scaleX} ${Math.max(0.4, scaleY)} ${scaleX}`);
+  }
+
+  // --- Global Handlers (called by components) ---
+  window.handleMassSliderChange = function(newMassValue) {
+    currentBrickMass = parseFloat(newMassValue);
+    const massReadout = document.querySelector('#mass-readout');
+    if (massReadout) {
+      massReadout.setAttribute('value', `Mass: ${currentBrickMass.toFixed(1)} kg`);
+    }
+    // If a brick is on the plate, re-calculate pressure with the new mass
+    if (activeBrick) {
+      const res = calculatePressure(currentBrickMass, activeContactArea);
+      updateSimulation(res.pressure, res.force);
+    }
+  };
+
+  window.handleBrickPlaced = function(brickID) {
+    activeBrick = brickID;
+    const res = calculatePressure(currentBrickMass, activeContactArea);
+    updateSimulation(res.pressure, res.force);
+  };
+
+  window.handleBrickRemoved = function() {
+    activeBrick = null;
+    updateSimulation(0, 0); // Reset pressure to zero
+  };
+
+  window.handleUserOnPad = function(userMass, footContactArea) {
+    const res = calculatePressure(userMass, footContactArea);
+    const padReadout = document.querySelector('#pad-pressure-readout');
+    if (padReadout) {
+      padReadout.setAttribute('value',
+        `Pressure: ${res.pressure.toFixed(2)} Pa\nForce: ${res.force.toFixed(2)} N`);
+    }
+  };
+
+  // =================================================================
+  // --- Custom A-Frame Components
+  // =================================================================
+
+  // 1) Pressure pad proximity detector
+  AFRAME.registerComponent('pressure-pad-detector', {
+    schema: {
+      userMass: {type:'number', default:70},     // kg
+      footArea: {type:'number', default:0.035},  // m² (two feet)
+      targetRig:{type:'selector', default:'#rig'}
+    },
+    init() {
+      this.isUserOnPad = false;
+      this.padReadout = document.querySelector('#pad-pressure-readout');
+      this.defaultText = 'Step On Pad\n0.0 N/m²';
+      this.worldPos = new THREE.Vector3();
+      this.rigWorldPos = new THREE.Vector3();
+    },
+    tick() {
+      const padPos = this.el.object3D.getWorldPosition(new THREE.Vector3());
+      const rigPos = this.data.targetRig.object3D.getWorldPosition(this.rigWorldPos);
+      const dist = padPos.distanceTo(rigPos);
+
+      if (dist < 1.5 && !this.isUserOnPad) {
+        this.isUserOnPad = true;
+        window.handleUserOnPad(this.data.userMass, this.data.footArea);
+      } else if (dist >= 1.5 && this.isUserOnPad) {
+        this.isUserOnPad = false;
+        this.padReadout.setAttribute('value', this.defaultText);
+      }
+    }
+  });
+
+  // 2) Slider control for mass
+  AFRAME.registerComponent('slider-control', {
+    schema: {
+      min: {default: 1},
+      max: {default: 20},
+      value: {default: 1},
+      targetFunction: {default: 'handleMassSliderChange'}
+    },
+    init() {
+      this.track = this.el.parentEl.querySelector('#massTrack');
+      this.knob  = this.el;
+      this.minX = -0.6;   // Half of the track's width
+      this.maxX =  0.6;
+
+      this.setValue(this.data.value); // Set initial value
+
+      const onDragMove = (e) => {
+        const parent = this.knob.object3D.parent;
+        const local = parent.worldToLocal(e.detail.position.clone());
+        const x = Math.min(this.maxX, Math.max(this.minX, local.x));
+        this.updatePosition(x);
+      };
+
+      this.knob.addEventListener('drag-move', onDragMove);
+
+      const onTrackClick = e => {
+        const int = e.detail?.intersection?.point;
+        if (!int) return;
+        const parent = this.knob.object3D.parent;
+        const local = parent.worldToLocal(int.clone());
+        const x = Math.min(this.maxX, Math.max(this.minX, local.x));
+        this.updatePosition(x);
+      };
+
+      this.track.addEventListener('click', onTrackClick);
+    },
+    setValue(v) {
+      const t = (v - this.data.min) / (this.data.max - this.data.min);
+      const x = this.minX + t * (this.maxX - this.minX);
+      this.updatePosition(x);
+    },
+    updatePosition(x) {
+      this.knob.setAttribute('position', `${x} -0.08 0.06`);
+      const t = (x - this.minX) / (this.maxX - this.minX);
+      const v = this.data.min + t * (this.data.max - this.data.min);
+      this.callTarget(v);
+    },
+    callTarget(v) {
+      if (typeof window[this.data.targetFunction] === 'function') {
+        window[this.data.targetFunction](v);
+      }
+    }
+  });
+
+  // 3) Snap bricks onto plate
+  AFRAME.registerComponent('snap-to-plate', {
+    schema: { plateId: {default: '#plateZone'} },
+    init() {
+      this.snapRadius = 0.18;
+      this.plate = document.querySelector(this.data.plateId);
+      this.isSnapped = false;
+      this.worldPos = new THREE.Vector3();
+      this.plateWorldPos = new THREE.Vector3();
+
+      this.el.addEventListener('grab-end', e => {
+        if (this.trySnap()) {
+          e.preventDefault(); // Prevent super-hands from dropping it
+        }
+      });
+
+      // Continually check if a grabbed brick should be removed from the plate
+      this.el.addEventListener('grab-start', () => {
+        if (this.isSnapped) {
+          this.isSnapped = false;
+          window.handleBrickRemoved();
+        }
+      });
+    },
+    trySnap() {
+      if (!this.plate) return;
+      const plateTop = this.plate.object3D.getWorldPosition(this.plateWorldPos);
+      const here = this.el.object3D.getWorldPosition(this.worldPos);
+      const dist = here.distanceTo(plateTop);
+
+      if (dist <= this.snapRadius) {
+        this.isSnapped = true;
+        const h = (this.el.getAttribute('geometry')?.height || 0.2)/2;
+        this.el.setAttribute('position', `${plateTop.x} ${plateTop.y + h} ${plateTop.z}`);
+        this.el.setAttribute('rotation', '0 0 0'); // Reset rotation
+        window.handleBrickPlaced(this.el.id);
+        return true;
+      }
+      return false;
+    }
+  });
+
+  // =================================================================
+  // --- Event Listeners & Initial Setup
+  // =================================================================
+  function flashColor(el, color='#2a9dff', ms=120) {
+    const mat = el.getAttribute('material') || {};
+    const orig = mat.color || el.getAttribute('color') || '#3d7cff';
+    el.setAttribute('color', color);
+    setTimeout(()=> el.setAttribute('color', orig), ms);
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    const plus  = document.querySelector('#btnPlus');
+    const minus = document.querySelector('#btnMinus');
+    const area  = document.querySelector('#btnArea');
+    const slider = document.querySelector('#massKnob');
+
+    function updateMass(newMass) {
+      currentBrickMass = Math.min(20, Math.max(1, newMass));
+      window.handleMassSliderChange(currentBrickMass);
+      slider.components['slider-control'].setValue(currentBrickMass);
+    }
+
+    plus.addEventListener('click', () => {
+      flashColor(plus);
+      updateMass(currentBrickMass + 1);
+    });
+
+    minus.addEventListener('click', () => {
+      flashColor(minus);
+      updateMass(currentBrickMass - 1);
+    });
+
+    const areas = [0.04, 0.02, 0.01]; let areaIndex = 0;
+    area.addEventListener('click', () => {
+      flashColor(area, '#cc8c00');
+      areaIndex = (areaIndex + 1) % areas.length;
+      activeContactArea = areas[areaIndex];
+
+      const side = Math.sqrt(activeContactArea);
+      const plateGeom = document.querySelector('#plateMesh');
+      plateGeom.setAttribute('geometry', `primitive: box; width:${side}; height:0.02; depth:${side}`);
+
+      // If a brick is on the plate, recalculate with new area
+      if (activeBrick) {
+        const res = calculatePressure(currentBrickMass, activeContactArea);
+        updateSimulation(res.pressure, res.force);
+      }
+    });
+
+    // Initialize UI on start
+    window.handleMassSliderChange(currentBrickMass);
+    updateSimulation(0, 0); // Start with zero pressure
+  });
+</script>
+
+<a-scene background="color:#ECECEC" vr-mode-ui="enabled:true" renderer="colorManagement:true; physicallyCorrectLights:true">
+  <!-- Camera + Controllers (laser + super-hands + mouse cursor) -->
+  <a-entity id="rig" position="0 1.6 0" movement-controls="speed:0.12">
+    <a-entity camera look-controls cursor="rayOrigin: mouse" raycaster="objects: .clickable, .interactable; far:8"></a-entity>
+
+    <!-- Left Hand -->
+    <a-entity id="leftHand"
+              tracked-controls="controller: 0"
+              laser-controls="hand:left"
+              raycaster="objects: .clickable, .interactable; far:8; showLine:true"
+              super-hands="colliderEvent: raycaster-intersection; 
+                           colliderEventProperty: els; 
+                           colliderEndEvent: raycaster-intersection-cleared; 
+                           grabStartButtons: triggerdown; 
+                           grabEndButtons: triggerup; 
+                           clickStartButtons: triggerdown; 
+                           clickEndButtons: triggerup;">
+    </a-entity>
+
+    <!-- Right Hand -->
+    <a-entity id="rightHand"
+              tracked-controls="controller: 1"
+              laser-controls="hand:right"
+              raycaster="objects: .clickable, .interactable; far:8; showLine:true"
+              super-hands="colliderEvent: raycaster-intersection; 
+                           colliderEventProperty: els; 
+                           colliderEndEvent: raycaster-intersection-cleared; 
+                           grabStartButtons: triggerdown; 
+                           grabEndButtons: triggerup; 
+                           clickStartButtons: triggerdown; 
+                           clickEndButtons: triggerup;">
+    </a-entity>
+  </a-entity>
+
+  <!-- Lights & ground -->
+  <a-sky color="#8888AA"></a-sky>
+  <a-entity light="type:ambient; color:#AFAFAF"></a-entity>
+  <a-entity light="type:directional; intensity:0.6" position="1 10 1"></a-entity>
+  <a-plane id="floor" rotation="-90 0 0" width="20" height="20" color="#333333" material="metalness:0.3; roughness:0.7"></a-plane>
+
+  <!-- Formula board -->
+  <a-plane width="1.5" height="0.6" color="#001133" position="-4 2 0" rotation="0 45 0">
+    <a-text value="P = F / A" align="center" width="1.4" color="#00FF00" position="0 0 0.03"></a-text>
+  </a-plane>
+
+  <!-- Experiment table -->
+  <a-entity position="0 1 -3" id="experiment-table">
+    <a-box width="2.5" height="0.05" depth="1" color="#442211" position="0 0 0"></a-box>
+
+    <!-- Round pad under balloon -->
+    <a-cylinder id="plateZone" radius="0.42" height="0.01" color="#AAAAAA" position="0 0.05 0"></a-cylinder>
+    <!-- Visual metal plate that changes size when clicking "Change Area" -->
+    <a-box id="plateMesh" position="0 0.06 0" color="#888888" geometry="primitive: box; width:0.2; height:0.02; depth:0.2"></a-box>
+
+    <!-- Balloon -->
+    <a-sphere id="balloon" radius="0.3" color="#FF3333" position="0 0.36 0" opacity="0.8"></a-sphere>
+
+    <!-- Gauge panel -->
+    <a-box width="1.0" height="0.6" depth="0.05" color="#001133" position="1.4 0.6 0" rotation="0 -30 0">
+      <a-text id="pressure-readout-text" value="Pressure: 0.0 N/m² (Pa)\nForce: 0.0 N"
+              align="center" width="0.9" color="#00FF00" position="0 0 0.03"></a-text>
+    </a-box>
+
+    <!-- Clickable control buttons (stay fixed; color flashes on click) -->
+    <a-box id="btnPlus"  class="clickable" color="#2b4d85" width="0.24" height="0.1" depth="0.05" position="0.35 0.95 0.4">
+      <a-text value="Increase Mass" align="center" width="0.8" color="#fff" position="0 0 0.03"></a-text>
+    </a-box>
+    <a-box id="btnMinus" class="clickable" color="#2b4d85" width="0.24" height="0.1" depth="0.05" position="0.05 0.95 0.4">
+      <a-text value="Decrease Mass" align="center" width="0.8" color="#fff" position="0 0 0.03"></a-text>
+    </a-box>
+    <a-box id="btnArea"  class="clickable" color="#8a5b00" width="0.36" height="0.1" depth="0.05" position="-0.35 0.95 0.4">
+      <a-text value="Change Area" align="center" width="0.8" color="#fff" position="0 0 0.03"></a-text>
+    </a-box>
+  </a-entity>
+
+  <!-- Bricks (grab with controllers; snap onto plate) -->
+  <a-box id="brick-a" class="interactable" color="#777777" width="0.3" height="0.3" depth="0.3"
+         position="-2 0.7 -3" snap-to-plate></a-box>
+
+  <!-- Mass slider panel -->
+  <a-entity id="massPanel" position="-2.5 1.5 -3" rotation="0 45 0">
+    <a-plane width="1.5" height="0.8" color="#003366" opacity="0.85"></a-plane>
+    <a-text value="Brick Mass (kg)" align="center" width="1.4" color="#fff" position="0 0.28 0.01"></a-text>
+    <a-text id="mass-readout" value="Mass: 1.0 kg" align="center" width="1.4" color="#00FF00" position="0 0.12 0.01"></a-text>
+
+    <a-box id="massTrack" class="clickable interactable" width="1.2" height="0.08" depth="0.03" color="#555" position="0 -0.08 0.01"></a-box>
+    <a-sphere id="massKnob" class="clickable interactable" radius="0.07" color="#FFCC00" position="-0.6 -0.08 0.06"
+              slider-control="min:1.0; max:20.0; value:1.0; targetFunction: handleMassSliderChange"></a-sphere>
+  </a-entity>
+
+  <!-- Floor pressure pad -->
+  <a-plane id="pressure-pad" rotation="-90 0 0" width="3" height="3" color="#990000" opacity="0.4"
+           position="3 0.001 0" class="clickable"
+           pressure-pad-detector="userMass:70; footArea:0.035; targetRig:#rig"></a-plane>
+
+  <a-box width="1.5" height="0.8" depth="0.05" color="#001133" position="3 1.2 -0.5">
+    <a-text id="pad-pressure-readout" value="Step On Pad\n0.0 N/m²" align="center" width="1.4" color="#00FF00" position="0 0 0.03"></a-text>
+  </a-box>
+</a-scene>
+</body>
+</html>
